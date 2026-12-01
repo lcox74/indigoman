@@ -53,31 +53,32 @@ func Parse(path string) (Document, error) {
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := strings.ToLower(strings.TrimSpace(scanner.Text()))
-		if line == "" || strings.HasPrefix(line, `.\"`) {
+		if line == "" || strings.HasPrefix(line, `.\"`) || strings.HasPrefix(line, `'\"`) {
 			continue
 		}
 
-		// Get Document Title
-		if l, found := strings.CutPrefix(line, `.Dt`); found {
-			name, section, _ := strings.Cut(l, " ")
-			doc.Name = name
-			doc.Section = section
+		// Macros are matched in lowercase as the line has been lowercased. This
+		// covers both the mdoc (`.Dt`, `.Sh`) and man (`.TH`, `.SH`) styles.
+		macro, args, _ := strings.Cut(line, " ")
+		args = strings.TrimSpace(args)
+
+		switch macro {
+		case ".dt": // Document Title
+			doc.Name, doc.Section, _ = strings.Cut(args, " ")
 			continue
-		}
 
-		// Check if Sourcing
-		if l, found := strings.CutPrefix(line, `.so`); found {
-			doc.Source = l
-			break
-		}
+		case ".so": // Sourcing
+			if activeField == "" {
+				doc.Source = filepath.Base(args)
+			}
+			continue
 
-		// Rotate Section Field
-		if l, found := strings.CutPrefix(line, `.Sh`); found {
+		case ".sh": // Rotate Section Field
 			if activeField != "" {
-				doc.fields[activeField] = activeContent
+				doc.fields[activeField] += activeContent
 			}
 
-			activeField = l
+			activeField = strings.ToUpper(strings.Trim(args, `"`))
 			activeContent = ""
 			continue
 		}
@@ -98,6 +99,17 @@ func Parse(path string) (Document, error) {
 
 	}
 	NoError(scanner.Err())
+
+	// Flush the last section
+	if activeField != "" {
+		doc.fields[activeField] += activeContent
+	}
+
+	// Alias files don't have a title, use the file name instead
+	if doc.Name == "" {
+		name := strings.TrimSuffix(doc.ID, filepath.Ext(doc.ID))
+		doc.Name = strings.ToLower(name)
+	}
 
 	return doc, nil
 }
@@ -145,9 +157,7 @@ func Analyse(d Document) DocumentAnalysed {
 		tokens := strings.Fields(content)
 
 		switch field {
-		case "NAME":
-		case "SYNOPSIS":
-		case "EXAMPLES":
+		case "NAME", "SYNOPSIS", "EXAMPLES":
 			// Filter Stop Words
 			tokens = slices.DeleteFunc(tokens, func(t string) bool {
 				return english.IsStopWord(t)
