@@ -1,21 +1,40 @@
 package main
 
 import (
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"maps"
-	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
+	"github.com/kljensen/snowball/english"
 	"github.com/lcox74/indigoman/internal"
 )
 
 const MacSDK = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/share/man"
+
+func ScanForDocuments(dir string) []internal.Document {
+	documents := make([]internal.Document, 0)
+
+	err := filepath.Walk(dir, func(path string, info fs.FileInfo, err error) error {
+		internal.NoError(err)
+
+		if !info.IsDir() {
+			doc, err := internal.Parse(path)
+			internal.NoError(err)
+
+			documents = append(documents, doc)
+		}
+
+		return nil
+	})
+	internal.NoError(err)
+
+	return documents
+}
+
+// TODO: Data structure for the index
 
 func indexCmd(args []string) {
 	path := MacSDK
@@ -23,73 +42,54 @@ func indexCmd(args []string) {
 		path = filepath.Clean(args[0])
 	}
 
-	fmt.Printf("indexing path [%s]...\n", path)
+	documents := ScanForDocuments(path)
+	documents = internal.ResolveAliases(documents)
 
-	index := make(internal.DocsIndex, 0)
-	err := filepath.Walk(path, func(path string, info fs.FileInfo, err error) error {
-		internal.NoError(err)
+	// Build the Index
+	idx := internal.NewIndex()
+	for _, doc := range documents {
+		analysed := internal.Analyse(doc)
+		idx.Add(analysed)
+	}
 
-		if !info.IsDir() {
+	// Save the Index
+	out, _ := os.Create("index.json")
+	json.NewEncoder(out).Encode(idx)
+	out.Close()
+}
 
-			buffer, _ := os.ReadFile(path)
+func TokeniseQuery(args []string) []string {
+	query := make([]string, 0)
 
-			toks := internal.Lex([]rune(string(buffer)))
-			freq := internal.TokenFreq(toks)
+	for _, arg := range args {
+		arg = strings.ToLower(arg)
 
-			total := 0
-			uniq := 0
-			for _, n := range freq {
-				total += n
-				uniq += 1
-			}
-
-			index[path] = internal.DocIndex{
-				Total: total,
-				Uniq:  uniq,
-				Toks:  freq,
-			}
+		if english.IsStopWord(arg) {
+			continue
 		}
 
-		return nil
-	})
-	internal.NoError(err)
-
-	fmt.Printf("writting to index file [index.json]...\n")
-	out, _ := os.Create("index.json")
-	defer out.Close()
-
-	if err := json.NewEncoder(out).Encode(index); err != nil {
-		fmt.Printf("error: failed to write index to file")
+		query = append(query, arg)
+		if stem := english.Stem(arg, false); arg != stem {
+			query = append(query, stem)
+		}
 	}
+
+	return query
 }
 
 func searchCmd(args []string) {
-	query := slices.Collect(internal.Lex([]rune(strings.Join(args, " "))))
+	query := TokeniseQuery(args)
 
-	indexFile, _ := os.Open("index.json")
+	idxFile, _ := os.Open("index.json")
 
-	index := make(internal.DocsIndex)
-	json.NewDecoder(indexFile).Decode(&index)
+	idx := &internal.Index{}
+	json.NewDecoder(idxFile).Decode(idx)
+	idxFile.Close()
 
-	docsNum := len(index)
+	results := idx.Search(query)
 
-	scores := make(map[string]float32)
-	for _, term := range query {
-		docs := internal.DocumentFreq(term, index)
-
-		idf := float32(math.Log10(float64(docsNum) / math.Max(1.0, float64(len(docs)))))
-
-		for doc, idx := range docs {
-			scores[doc] += float32(idx.Toks[term]) / float32(idx.Total) * idf
-		}
-	}
-
-	keys := slices.SortedFunc(maps.Keys(scores), func(a, b string) int {
-		return cmp.Compare(scores[b], scores[a])
-	})
-
-	for _, k := range keys[:10] {
-		fmt.Printf("%s: %f\n", k, scores[k])
+	for _, k := range results[:min(10, len(results))] {
+		fmt.Printf("%s: %f\n", k.DocID, k.Score)
 	}
 }
 
